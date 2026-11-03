@@ -260,6 +260,7 @@ def tag_sponsor(x):
         "Janssen (France)",
         "LABORATOIRE INNOTECH INTERNATIONAL",
         "Lesaffre International",
+        "LFB (France)",
         "Mayne Pharma International Pty Ltd",
         "Medacta International SA",
         "Medicrea International",
