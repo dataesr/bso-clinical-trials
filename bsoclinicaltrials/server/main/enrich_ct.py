@@ -256,7 +256,7 @@ def tag_sponsor(x):
         "HUYABIO International, LLC.",
         "Incyte (United States)",
         "Incyte Biosciences International Sàrl",
-        "Institut de Recherches Internationales Servier (France)"
+        "Institut de Recherches Internationales Servier (France)",
         "Janssen (France)",
         "LABORATOIRE INNOTECH INTERNATIONAL",
         "Lesaffre International",
