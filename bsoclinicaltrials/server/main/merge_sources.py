@@ -92,47 +92,23 @@ def merge_all(dates_ct, dates_euctr, dates_ctis):
         ct_transformed[k] = {}
         for ct in raw_trials[k]:
             ct_transformed[k][ct[k]] = transform_ct(ct)
-    matches = {}
-    matches = update_matches(matches, raw_trials["NCTId"], "NCTId", "eudraCT")
-    matches = update_matches(matches, raw_trials["CTIS"], "CTIS", "NCTId")
-    matches = update_matches(matches, raw_trials["eudraCT"], "eudraCT", "NCTId")
-    known_ids = set()
-    all_ct = []
-    for current_id_type in sources:
-        for ct in raw_trials[current_id_type]:
-            if ct[current_id_type] in known_ids:
-                continue
-            ct_merge = ct_transformed[current_id_type][ct[current_id_type]]
-            current_ids = [ct[current_id_type]]
-            if ct[current_id_type] in matches:
-                for x in matches[ct[current_id_type]]:
-                    other_id_type = list(matches[ct[current_id_type]][0].keys())[0]
-                    other_id = matches[ct[current_id_type]][0][other_id_type]
-                    current_ids.append(other_id)
-                    if other_id not in ct_transformed[other_id_type]:
-                        pass
-                    else:
-                        other_version = ct_transformed[other_id_type][other_id]
-                        ct_merge = merge_ct(ct_merge, other_version)
-            all_ct.append(ct_merge)
-            for i in current_ids:
-                known_ids.add(i)
-    all_ct_final = [untransform_ct(e) for e in all_ct]
-    # Extra deduplication is needed
-    all_ct_final.reverse()
-    known_ids_dedup = set([])
+    # Records of the different registries describing the same trial are merged together.
+    # Each record belongs to a single group, so no further deduplication is needed.
     all_ct_final_dedup = []
-    for ct in all_ct_final:
-        skip = False
-        for source in sources:
-            if ct.get(source) in known_ids_dedup:
-                skip = True
-        if skip:
-            continue
+    for records, nodes in get_components(raw_trials, sources):
+        ct_merge = {}
+        for id_type, ct_id in records:
+            ct_merge = merge_ct(ct_merge, ct_transformed[id_type][ct_id])
+        ct = untransform_ct(ct_merge)
+        # Registry ids are the ids of the merged records, or references to records that were not harvested.
+        # A reference to a record merged in another trial is a wrong cross-reference, and is removed.
+        for id_type in sources:
+            own_ids = [ct_id for record_id_type, ct_id in records if record_id_type == id_type]
+            if len(own_ids) > 0:
+                ct[id_type] = own_ids[0]
+            elif ct.get(id_type) is not None and (id_type, ct[id_type]) not in nodes:
+                del ct[id_type]
         all_ct_final_dedup.append(ct)
-        for source in sources:
-            if ct.get(source):
-                known_ids_dedup.add(ct[source])
     snapshot_date = max(date_ct, date_euctr, date_ctis)
     snapshot_millesime = get_millesime(snapshot_date.replace("-", ""))
     for ct in all_ct_final_dedup:
@@ -176,34 +152,112 @@ def untransform_ct(ct):
         elif f in list_of_dict:
             new_ct[f] = ct[f]
         elif f in list_of_str:
-            new_ct[f] = [elt[f] for elt in ct[f]]
+            # Same value from several sources (e.g. location_country from ClinicalTrials.gov and CTIS) kept once
+            new_ct[f] = list(dict.fromkeys([elt[f] for elt in ct[f]]))
         elif len(ct[f]) == 1:
             new_ct[f] = ct[f][0][f]
         else:
             possibilities = [ct[f][i][f] for i in range(0, len(ct[f])) if f in ct[f][i]]
-            sources = [ct[f][i]["source"] for i in range(0, len(ct[f]))]
             if isinstance(possibilities[0], bool):
                 new_ct[f] = any(possibilities)  # at least one True
-            elif "clinical_trials" in sources:
-                new_ct[f] = [ct[f][i][f] for i in range(0, len(ct[f])) if ct[f][i]["source"] == "clinical_trials"][0]
             else:
-                logger.debug("THAT SHOULD NOT HAPPEN ??")
-                logger.debug(ct[f])
+                priority = CTIS_FIRST_PRIORITY if f in CTIS_FIRST_FIELDS else DEFAULT_PRIORITY
+                new_ct[f] = get_by_priority(ct[f], f, priority)
+    # ClinicalTrials.gov dates are kept when they are actual. Otherwise (estimated or no type), the date
+    # notified in CTIS, always an actual one, is used.
+    for date_field in ["study_start_date", "study_completion_date"]:
+        ctis_dates = [elt[date_field] for elt in ct.get(date_field, []) if elt.get("source") == "ctis" and date_field in elt]
+        date_type = new_ct.get(f"{date_field}_type")
+        if len(ctis_dates) > 0 and not (isinstance(date_type, str) and date_type.upper() == "ACTUAL"):
+            new_ct[date_field] = ctis_dates[0]
+            new_ct[f"{date_field}_type"] = "ACTUAL"
     return new_ct
 
 
-def update_matches(matches, new_trials, id1_type, id2_type):
-    for ct in new_trials:
-        id1 = ct[id1_type]
-        if id2_type in ct and ct[id2_type]:
-            id2 = ct[id2_type]
-            if id1 not in matches:
-                matches[id1] = []
-            matches[id1].append({ id2_type: id2 })
-            if id2 not in matches:
-                matches[id2] = []
-            matches[id2].append({ id1_type: id1 })
-    return matches
+# Source used when the sources disagree on a field
+DEFAULT_PRIORITY = ["clinical_trials", "ctis", "euctr"]
+# CTIS holds the status notified by the sponsor to the member states, which is more up to date
+CTIS_FIRST_FIELDS = ["status"]
+CTIS_FIRST_PRIORITY = ["ctis", "clinical_trials", "euctr"]
+
+
+def get_by_priority(elements, field, priority):
+    candidates = [elt for elt in elements if field in elt]
+    # sorted is stable: for a given source, the first element is kept
+    candidates = sorted(candidates, key=lambda elt: priority.index(elt.get("source")) if elt.get("source") in priority else len(priority))
+    return candidates[0][field]
+
+
+def is_valid_id(x):
+    return isinstance(x, str) and len(x.strip()) > 0
+
+
+def get_components(raw_trials, sources):
+    """Group the records of the different registries that describe the same trial.
+    Each record is linked to the ids it references in the other registries, and linked records are grouped,
+    even indirectly (NCTId <-> eudraCT <-> CTIS). A group never gathers two records of the same registry:
+    a link that would do so comes from a wrong cross-reference and is ignored. The most reliable links are
+    applied first: links declared by both records, then transitions from EudraCT to CTIS, then the others."""
+    records = set()
+    links = []
+    for id_type in sources:
+        for ct in raw_trials[id_type]:
+            node = (id_type, ct[id_type])
+            records.add(node)
+            for other_id_type in sources:
+                if other_id_type != id_type and is_valid_id(ct.get(other_id_type)):
+                    links.append((node, (other_id_type, ct[other_id_type])))
+    links_set = set(links)
+
+    def get_link_rank(link):
+        node, other_node = link
+        if (other_node, node) in links_set:
+            return 0
+        if node[0] == "CTIS" and other_node[0] == "eudraCT":
+            return 1
+        return 2
+
+    # Union-find on (id_type, id) nodes, with the registries that have a record in each group
+    parent = {}
+    registries = {}
+
+    def find(node):
+        if node not in parent:
+            parent[node] = node
+            registries[node] = {node[0]} if node in records else set()
+        root = node
+        while parent[root] != root:
+            root = parent[root]
+        while parent[node] != root:
+            parent[node], node = root, parent[node]
+        return root
+
+    nb_ignored_links = 0
+    # sorted is stable: for a given rank, links are applied in the order of the sources
+    for node1, node2 in sorted(links, key=get_link_rank):
+        root1, root2 = find(node1), find(node2)
+        if root1 == root2:
+            continue
+        if registries[root1] & registries[root2]:
+            nb_ignored_links += 1
+            logger.debug(f"Link {node1} -> {node2} ignored, as it would merge two records of the same registry")
+            continue
+        parent[root2] = root1
+        registries[root1] |= registries.pop(root2)
+    logger.debug(f"{nb_ignored_links} links between registries ignored")
+    # For each group: its records, ordered by source (NCTId, CTIS, eudraCT) then by input order,
+    # and all its nodes (records and referenced ids)
+    groups = {}
+    for id_type in sources:
+        for ct in raw_trials[id_type]:
+            node = (id_type, ct[id_type])
+            group_records = groups.setdefault(find(node), [])
+            if node not in group_records:
+                group_records.append(node)
+    nodes = {}
+    for node in parent:
+        nodes.setdefault(find(node), set()).add(node)
+    return [(group_records, nodes[root]) for root, group_records in groups.items()]
 
 
 def transform_ct(ct_org):
@@ -240,7 +294,7 @@ def merge_ct(ct1, ct2):
     ct = {}
     fields = list(set(list(ct1.keys()) + list(ct2.keys())))
     for f in fields:
-        ct[f] = ct1.get(f, [])
+        ct[f] = list(ct1.get(f, []))
         for e in ct2.get(f, []):
             if e not in ct[f]:
                 ct[f].append(e)
