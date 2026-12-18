@@ -145,8 +145,9 @@ def parse_ctis(ct):
         "CTIS": ct.get("ctNumber"),
         "id": ct.get("ctNumber"),
     }
-    res["title"] = ct.get("authorizedApplication", {}).get("authorizedPartI", {}).get(
-        "trialDetails", {}).get("clinicalTrialIdentifiers", {}).get("fullTitle")
+    trial_identifiers = ct.get("authorizedApplication", {}).get("authorizedPartI", {}).get(
+        "trialDetails", {}).get("clinicalTrialIdentifiers", {})
+    res["title"] = trial_identifiers.get("fullTitle") or trial_identifiers.get("publicTitle")
     res["study_start_date"] = ct.get("startDateEU")
     countries = ct.get("authorizedApplication", {}).get("authorizedPartsII", [])
     if len(countries) == 0:
@@ -207,6 +208,10 @@ def parse_ctis(ct):
         other_id = {"id": eudract_id, "source": "CTIS", "type": "EUDRACT_NUMBER"}
         other_ids.append(other_id)
         res["eudraCT"] = eudract_id
+    # The "short title" of CTIS is the sponsor's protocol code (searched by the "protocolCode" criterion of the API)
+    protocol_code = trial_identifiers.get("shortTitle")
+    if protocol_code:
+        other_ids.append({"id": protocol_code, "source": "CTIS", "type": "org_study_id"})
     if len(other_ids) > 0:
         res["other_ids"] = other_ids
     # Lead sponsor

@@ -1,6 +1,8 @@
 import pandas as pd
+import re
 
 from bsoclinicaltrials.server.main.logger import get_logger
+from bsoclinicaltrials.server.main.strings import strip_accents
 from bsoclinicaltrials.server.main.utils import get_millesime
 from bsoclinicaltrials.server.main.utils_swift import get_objects, set_objects
 
@@ -192,12 +194,62 @@ def is_valid_id(x):
     return isinstance(x, str) and len(x.strip()) > 0
 
 
+# Registries whose records are also linked by the sponsor's protocol code
+PROTOCOL_CODE_LINKED_REGISTRIES = [("NCTId", "CTIS"), ("eudraCT", "CTIS")]
+MIN_TITLE_SIMILARITY = 0.5
+
+
+def get_protocol_codes(ct):
+    # Sponsor's protocol codes of a record (ClinicalTrials.gov org study id, EUCTR A.4.1, CTIS short title),
+    # normalized, and only when distinctive enough: at least 5 characters, with letters and digits
+    codes = set()
+    other_ids = ct.get("other_ids")
+    for other_id in (other_ids if isinstance(other_ids, list) else []):
+        if isinstance(other_id, dict) and other_id.get("type") == "org_study_id":
+            code = re.sub(r"[^A-Z0-9]", "", str(other_id.get("id")).upper())
+            if len(code) >= 5 and re.search(r"[A-Z]", code) and re.search(r"[0-9]", code) and not code.startswith("NCT"):
+                codes.add(code)
+    return codes
+
+
+def get_title_tokens(title):
+    if not isinstance(title, str):
+        return set()
+    return set([w for w in re.findall(r"[a-z0-9]+", strip_accents(title).lower()) if len(w) >= 4])
+
+
+def are_titles_similar(title1, title2):
+    tokens1, tokens2 = get_title_tokens(title1), get_title_tokens(title2)
+    if len(tokens1) == 0 or len(tokens2) == 0:
+        return False
+    return len(tokens1 & tokens2) / min(len(tokens1), len(tokens2)) >= MIN_TITLE_SIMILARITY
+
+
+def get_protocol_code_links(raw_trials):
+    # Records of two registries sharing a protocol code, which is carried by a single record in each registry,
+    # and with similar titles (the same code may be used by different sponsors)
+    records_by_code = {}
+    for id_type in set([id_type for pair in PROTOCOL_CODE_LINKED_REGISTRIES for id_type in pair]):
+        records_by_code[id_type] = {}
+        for ct in raw_trials[id_type]:
+            for code in get_protocol_codes(ct):
+                records_by_code[id_type].setdefault(code, []).append(ct)
+    links = []
+    for id_type1, id_type2 in PROTOCOL_CODE_LINKED_REGISTRIES:
+        for code, cts1 in records_by_code[id_type1].items():
+            cts2 = records_by_code[id_type2].get(code, [])
+            if len(cts1) == 1 and len(cts2) == 1 and are_titles_similar(cts1[0].get("title"), cts2[0].get("title")):
+                links.append(((id_type1, cts1[0][id_type1]), (id_type2, cts2[0][id_type2])))
+    return links
+
+
 def get_components(raw_trials, sources):
     """Group the records of the different registries that describe the same trial.
     Each record is linked to the ids it references in the other registries, and linked records are grouped,
     even indirectly (NCTId <-> eudraCT <-> CTIS). A group never gathers two records of the same registry:
     a link that would do so comes from a wrong cross-reference and is ignored. The most reliable links are
-    applied first: links declared by both records, then transitions from EudraCT to CTIS, then the others."""
+    applied first: links declared by both records, then transitions from EudraCT to CTIS, then the others,
+    and lastly the links by protocol code, for records without any cross-reference."""
     records = set()
     links = []
     for id_type in sources:
@@ -232,19 +284,22 @@ def get_components(raw_trials, sources):
             parent[node], node = root, parent[node]
         return root
 
-    nb_ignored_links = 0
-    # sorted is stable: for a given rank, links are applied in the order of the sources
-    for node1, node2 in sorted(links, key=get_link_rank):
+    def link(node1, node2):
         root1, root2 = find(node1), find(node2)
         if root1 == root2:
-            continue
+            return None
         if registries[root1] & registries[root2]:
-            nb_ignored_links += 1
             logger.debug(f"Link {node1} -> {node2} ignored, as it would merge two records of the same registry")
-            continue
+            return False
         parent[root2] = root1
         registries[root1] |= registries.pop(root2)
-    logger.debug(f"{nb_ignored_links} links between registries ignored")
+        return True
+
+    # sorted is stable: for a given rank, links are applied in the order of the sources
+    results = [link(node1, node2) for node1, node2 in sorted(links, key=get_link_rank)]
+    logger.debug(f"{results.count(False)} links between registries ignored")
+    results = [link(node1, node2) for node1, node2 in get_protocol_code_links(raw_trials)]
+    logger.debug(f"{results.count(True)} records merged by protocol code ({results.count(False)} links ignored)")
     # For each group: its records, ordered by source (NCTId, CTIS, eudraCT) then by input order,
     # and all its nodes (records and referenced ids)
     groups = {}
