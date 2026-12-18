@@ -3,67 +3,144 @@ import requests
 import time
 
 from bsoclinicaltrials.server.main.logger import get_logger
-from bsoclinicaltrials.server.main.utils import chunks, my_parse_date
+from bsoclinicaltrials.server.main.strings import strip_accents
+from bsoclinicaltrials.server.main.utils import my_parse_date
 from bsoclinicaltrials.server.main.utils_swift import get_objects, set_objects
 
 
 container = "clinical-trials"
 logger = get_logger(__name__)
 
+CTIS_API_URL = "https://euclinicaltrials.eu/ctis-public-api"
+# Code of France among the member states concerned (msc) of CTIS. The French outermost regions (Guadeloupe,
+# Martinique, French Guiana, Réunion, Mayotte, Saint-Martin) belong to the EU: their trials are authorised by France.
+FRANCE_MSC_CODE = 250
+# The CTIS public API serves at most 10,000 results per search: beyond, it returns empty pages with "showWarning"
+MAX_SEARCH_RESULTS = 10000
+NB_HARVEST_ATTEMPTS = 3
 
-def harvest():
-    # 1. Collect all clinical trials
+
+def post_search(criteria, page, per_page):
+    r = requests.post(f"{CTIS_API_URL}/search", verify=False, json={
+        "pagination": {"page": page, "size": per_page},
+        "sort": {"property": "ctNumber", "direction": "ASC"},
+        "searchCriteria": criteria,
+    })
+    r.raise_for_status()
+    return r.json()
+
+
+def count_search(criteria):
+    return post_search(criteria, page=1, per_page=1).get("pagination", {}).get("totalRecords", 0)
+
+
+def search(criteria, per_page=400):
+    # All the results of a search, which must be under the cap of the API
     cts = []
     page = 0
-    per_page = 400
     while True:
         page += 1
-        r = requests.post("https://euclinicaltrials.eu/ctis-public-api/search", verify=False, json={
-            "pagination": {
-                "page": page,
-                "size": per_page
-            },
-            "sort": {
-                "property": "ctNumber",
-                "direction": "ASC"
-            },
-            "searchCriteria": {
-            }
-        })
-        data = r.json().get("data", [])
-        cts += data
-        if len(data) < per_page:
+        response = post_search(criteria, page, per_page)
+        nb_results = response.get("pagination", {}).get("totalRecords", 0)
+        if response.get("showWarning") or nb_results > MAX_SEARCH_RESULTS:
+            raise Exception(f"CTIS search {criteria} exceeds the {MAX_SEARCH_RESULTS} results served by the API")
+        cts += response.get("data", [])
+        if not response.get("pagination", {}).get("nextPage"):
             break
+    return cts
+
+
+def search_france():
+    # The search of the French trials is split by status, each part staying under the cap of the API.
+    # The parts must add up to the number of French trials: otherwise, a status is missing from STATUS_CODE_MAPPING,
+    # or some trials changed status during the search, which is then done again.
+    for attempt in range(1, NB_HARVEST_ATTEMPTS + 1):
+        nb_expected = count_search({"msc": [FRANCE_MSC_CODE]})
+        cts = {}
+        for status_code in STATUS_CODE_MAPPING:
+            for ct in search({"msc": [FRANCE_MSC_CODE], "status": [status_code]}):
+                cts[ct["ctNumber"]] = ct
+        logger.debug(f"CTIS: {len(cts)} French trials collected by status, {nb_expected} expected (attempt {attempt})")
+        if len(cts) == nb_expected:
+            return [cts[ct_number] for ct_number in sorted(cts)]
+    raise Exception(f"CTIS: {len(cts)} French trials collected by status instead of {nb_expected}. "
+                    "Check that every CTIS status code is in STATUS_CODE_MAPPING.")
+
+
+def harvest():
+    # 1. Collect the French clinical trials
+    cts = search_france()
     # 2. For each French clinical trial, find detailed metadata
     cts_fr = []
-    for chunk in chunks(cts, 1000):
-        for ct in chunk:
-            # Filter on French clinical trials
-            if "france" in [country.lower().split(":")[0] for country in ct.get("trialCountries")]:
-                r = requests.get(
-                    f"https://euclinicaltrials.eu/ctis-public-api/retrieve/{ct.get('ctNumber')}", verify=False)
-                cts_fr.append(r.json())
-            time.sleep(1)
+    for ct in cts:
+        r = requests.get(f"{CTIS_API_URL}/retrieve/{ct.get('ctNumber')}", verify=False)
+        cts_fr.append(r.json())
+        time.sleep(1)
     # 3. Save it in Object Storage
     today = datetime.date.today()
     set_objects(cts_fr, container, f"ctis_raw_{today}.json.gz")
     return cts_fr
 
 
+# CTIS public trial status codes (field "ctPublicStatusCode" of the retrieve API), with the labels
+# of the CTIS public portal, mapped to the ClinicalTrials.gov vocabulary used in the BSO.
+STATUS_CODE_MAPPING = {
+    1: "Not yet recruiting",  # Under evaluation
+    2: "Not yet recruiting",  # Authorised, recruitment pending
+    3: "Recruiting",  # Authorised, recruiting
+    4: "Recruiting",  # Ongoing, recruiting
+    5: "Active, not recruiting",  # Ongoing, recruitment ended
+    6: "Suspended",  # Temporarily halted
+    7: "Suspended",  # Suspended
+    8: "Completed",  # Ended ("Terminated" when ended early, see get_status)
+    9: "Withdrawn",  # Expired: no participant included within the validity of the authorisation
+    10: "Withdrawn",  # Revoked
+    11: "Not authorised",  # Not authorised
+    12: "Withdrawn",  # Cancelled
+}
+# Fallback on the status label when the code is missing
+STATUS_LABEL_MAPPING = {
+    "Authorised, not started": "Not yet recruiting",
+    "Authorised, recruitment pending": "Not yet recruiting",
+    "Authorised, recruiting": "Recruiting",
+    "Ongoing, not yet recruiting": "Not yet recruiting",
+    "Ongoing, recruiting": "Recruiting",
+    "Ongoing, recruitment ended": "Active, not recruiting",
+    "Halted": "Suspended",
+    "Temporarily halted": "Suspended",
+    "Suspended": "Suspended",
+    "Ended": "Completed",
+    "Expired": "Withdrawn",
+    "Revoked": "Withdrawn",
+    "Not authorised": "Not authorised",
+    "Cancelled": "Withdrawn",
+}
+
+
+def is_early_terminated(ct):
+    # The trial ended early in at least one member state, and ended normally in none
+    trial_events = (ct.get("events") or {}).get("trialEvents") or []
+    early_termination = any(msc.get("earlyTerminationReason") for msc in trial_events)
+    normal_end = any(event.get("notificationType") == "END_OF_TRIAL"
+                     for msc in trial_events for event in (msc.get("events") or []))
+    return early_termination and not normal_end
+
+
+def get_status(ct):
+    status = STATUS_CODE_MAPPING.get(ct.get("ctPublicStatusCode"))
+    if status is None:
+        status = STATUS_LABEL_MAPPING.get(ct.get("ctPublicStatus") or ct.get("ctStatus"))
+    if status is None:
+        logger.debug(f"CTIS: unknown status for {ct.get('ctNumber')}: {ct.get('ctPublicStatusCode')} {ct.get('ctStatus')}")
+        return None
+    if status == "Completed" and is_early_terminated(ct):
+        return "Terminated"
+    return status
+
+
 def parse_ctis(ct):
     if ct.get("ctNumber") is None:
         return
-    status_mapping = {
-        "Authorised, not started": "Active, not recruiting",
-        "Ongoing, recruiting": "Recruiting",
-        "Ongoing, not yet recruiting": "Not yet recruiting",
-        "Ongoing, recruitment ended": "Active, not recruiting",
-        "Ended": "Completed",
-        "Not authorised": "Not authorised",
-        "Halted": "Suspended",
-        "Revoked": "Withdrawn"
-    }
-
     res = {
         "CTIS": ct.get("ctNumber"),
         "id": ct.get("ctNumber"),
@@ -75,6 +152,15 @@ def parse_ctis(ct):
     if len(countries) == 0:
         logger.debug(f"CTIS: No country authorized for {ct.get('ctNumber')}")
     res["enrollment_count"] = sum([country.get("recruitmentSubjectCount", 0) for country in countries])
+    # Location countries: the member states concerned, the countries of the trial sites (a site may be in a French
+    # outermost region, as Guadeloupe) and the countries outside the EEA ("rest of the world"), named as in
+    # ClinicalTrials.gov (lowercase, without accents)
+    location_countries = [(country.get("mscInfo") or {}).get("countryName") for country in countries]
+    location_countries += [((site.get("organisationAddressInfo") or {}).get("address") or {}).get("countryName")
+                           for country in countries for site in (country.get("trialSites") or [])]
+    location_countries += [row_country.get("name") for row_country in (
+        ct.get("authorizedApplication", {}).get("authorizedPartI", {}).get("rowCountriesInfo") or [])]
+    res["location_country"] = sorted(set([strip_accents(c).lower() for c in location_countries if c]))
     # Results
     results = ct.get("results", {})
     results = results.get("summaryResults", []) + results.get(
@@ -115,6 +201,12 @@ def parse_ctis(ct):
             other_id = {"id": id, "source": "CTIS",
                         "type": additional_id.get("otherRegistryName")}
             other_ids.append(other_id)
+    # EudraCT number of the trials transitioned from the Directive 2001/20/EC to CTIS
+    eudract_id = (ct.get("authorizedApplication", {}).get("eudraCt") or {}).get("eudraCtCode")
+    if eudract_id:
+        other_id = {"id": eudract_id, "source": "CTIS", "type": "EUDRACT_NUMBER"}
+        other_ids.append(other_id)
+        res["eudraCT"] = eudract_id
     if len(other_ids) > 0:
         res["other_ids"] = other_ids
     # Lead sponsor
@@ -129,7 +221,7 @@ def parse_ctis(ct):
     if len(application_infos) > 0:
         res["study_first_submit_date"] = my_parse_date(application_infos[0].get("submissionDate"))
     res["study_completion_date"] = my_parse_date(ct.get("endDateEU"))
-    res["status"] = status_mapping.get(ct.get("ctPublicStatus"), "Unknown status")
+    res["status"] = get_status(ct)
     res["study_type"] = "Interventional"
     res["intervention_type_raw"] = ["DRUG (presumed)"]
     res["intervention_type"] = "DRUG (presumed)"
