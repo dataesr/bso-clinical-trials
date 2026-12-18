@@ -1,5 +1,6 @@
 import pandas as pd
 
+from bsoclinicaltrials.server.main.clinical_trials import countries as french_countries
 from bsoclinicaltrials.server.main.sirano import get_sirano
 from bsoclinicaltrials.server.main.strings import normalize
 from bsoclinicaltrials.server.main.utils import chunks, get_dois_info
@@ -535,13 +536,13 @@ def enrich_ct(ct, sirano_dict):
             - pd.to_datetime(ct["study_start_date"])
         ).days
         ct["delay_start_completion"] = delay_start_completion
+    # Unknown (None) when the record has no location country (EUCTR, ClinicalTrials.gov record without location)
     french_location_only = None
-    location_country = ct.get("location_country", [])
-    if isinstance(location_country, list):
+    location_country = ct.get("location_country")
+    if isinstance(location_country, list) and len(location_country) > 0:
+        # France and its overseas territories are French locations
         location_country_lower = list(
-            set([loc.lower() for loc in location_country]))
-        if "france" in location_country_lower:
-            location_country_lower.remove("france")
+            set([loc.lower() for loc in location_country]) - set(french_countries))
         if len(location_country_lower) > 0:
             french_location_only = False
         else:
@@ -579,15 +580,20 @@ def enrich_ct(ct, sirano_dict):
             ct["results_details"][date].get("has_results", False)
             or ct["results_details"][date]["has_publications_result"]
         )
+    # Statuses come as "Active, not recruiting" (EUCTR, CTIS, ClinicalTrials.gov API v1)
+    # or as "Active_not_recruiting" (ClinicalTrials.gov API v2 "ACTIVE_NOT_RECRUITING", capitalized)
     current_status = ct.get("status")
+    if isinstance(current_status, str):
+        current_status = current_status.lower().replace("_", " ").replace(",", "").strip()
     status_simplified = "Unknown"
-    if current_status in ["Completed"]:
+    if current_status in ["completed"]:
         status_simplified = "Completed"
     elif current_status in [
-        "Ongoing",
-        "Recruiting",
-        "Active, not recruiting",
-        "Not yet recruiting",
+        "ongoing",
+        "recruiting",
+        "active not recruiting",
+        "not yet recruiting",
+        "enrolling by invitation",
     ]:
         status_simplified = "Ongoing"
     ct["status_simplified"] = status_simplified
