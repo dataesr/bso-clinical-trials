@@ -8,7 +8,19 @@ from bsoclinicaltrials.server.main.utils_swift import get_objects, set_objects
 
 logger = get_logger(__name__)
 
-countries = ["france", "french guiana", "guadeloupe", "martinique", "mayotte", "reunion"]
+# France and its overseas territories, as named in ClinicalTrials.gov. Saint-Barthélemy, Saint-Pierre-et-Miquelon
+# and Wallis-et-Futuna have no study in ClinicalTrials.gov yet, so their exact name there cannot be checked.
+countries = [
+    "france",
+    "french guiana",
+    "french polynesia",
+    "french southern and antarctic lands",
+    "guadeloupe",
+    "martinique",
+    "mayotte",
+    "new caledonia",
+    "reunion",
+]
 sponsors = [
     "Aix Marseille Université",
     "Assistance Publique - Hôpitaux de Paris",
