@@ -250,7 +250,7 @@ def parse_study(input_study):
         if "doi:" in r.get("citation", "").lower():
             doi = re.sub(".*doi:", "", r.get("citation", "")).strip().lower()
             doi = doi.split(" ")[0]
-            if doi[-1] == ".":
+            if doi and doi[-1] == ".":
                 doi = doi[:-1]
             r["doi"] = doi
     # IPD individual patient data
