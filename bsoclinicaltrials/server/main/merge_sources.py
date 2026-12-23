@@ -53,6 +53,14 @@ def merge_all(dates_ct, dates_euctr, dates_ctis):
     raw_trials["NCTId"] = raw_trials2["NCTId"][date_ct]
     raw_trials["CTIS"] = raw_trials2["CTIS"][date_ctis]
     raw_trials["eudraCT"] = raw_trials2["eudraCT"][date_euctr]
+    # A CTIS application may be resubmitted under the same number with a new suffix (e.g. 2022-500535-36-00,
+    # not authorised, then 2022-500535-36-01): only the latest version is kept, and the references to the
+    # former versions are redirected to it
+    raw_trials["CTIS"] = keep_latest_ctis_versions(raw_trials["CTIS"])
+    latest_ctis = {get_ctis_base(ct["CTIS"]): ct["CTIS"] for ct in raw_trials["CTIS"]}
+    for ct in raw_trials["NCTId"] + raw_trials["eudraCT"]:
+        if is_valid_id(ct.get("CTIS")):
+            ct["CTIS"] = latest_ctis.get(get_ctis_base(ct["CTIS"]), ct["CTIS"])
     # Create dict to historicize the references
     historicize = {}
     for id_type in raw_trials2:
@@ -128,15 +136,66 @@ def merge_all(dates_ct, dates_euctr, dates_ctis):
         if "has_results_or_publications" in ct:
             ct["results_details"][snapshot_millesime]["has_results_or_publications"] = ct.get("has_results_or_publications")
             del ct["has_results_or_publications"]
+        # Results history: for each past millesime, the entries of the different registries of the trial are combined,
+        # so that a registry without publications (EUCTR, CTIS) does not hide the publications of ClinicalTrials.gov.
+        # For a registry, the latest harvest of the millesime is used. The current millesime is never overwritten.
+        history = {}
         for source in sources:
-            if ct.get(source):
-                for date in historicize[source]:
-                    date_millesime = get_millesime(date.replace("-", ""))
-                    if historicize[source][date].get(ct.get(source)):
-                        if isinstance(ct.get("results_details"), dict):
-                            ct["results_details"][date_millesime] = historicize[source][date][ct.get(source)]
+            if not ct.get(source):
+                continue
+            for date in sorted(historicize[source]):
+                date_millesime = get_millesime(date.replace("-", ""))
+                entry = historicize[source][date].get(ct.get(source))
+                if entry and date_millesime != snapshot_millesime:
+                    history.setdefault(date_millesime, {})[source] = entry
+        for date_millesime, entries in history.items():
+            ct["results_details"][date_millesime] = merge_history_entries(list(entries.values()))
     set_objects(all_ct_final_dedup, "clinical-trials", f"merged_ct_{snapshot_date}.json.gz")
     return all_ct_final_dedup
+
+
+def get_ctis_base(ctis_id):
+    # CTIS number without its resubmission suffix: 2022-500535-36-01 -> 2022-500535-36
+    match = re.match(r"^(\d{4}-\d{6}-\d{2})-(\d{2})$", ctis_id.strip()) if isinstance(ctis_id, str) else None
+    return match.group(1) if match else ctis_id
+
+
+def keep_latest_ctis_versions(cts):
+    latest = {}
+    for ct in cts:
+        base = get_ctis_base(ct["CTIS"])
+        if base not in latest or ct["CTIS"] > latest[base]["CTIS"]:
+            latest[base] = ct
+    former_versions = [ct for ct in cts if latest[get_ctis_base(ct["CTIS"])] is not ct]
+    for former in former_versions:
+        ct = latest[get_ctis_base(former["CTIS"])]
+        other_ids = ct.get("other_ids") if isinstance(ct.get("other_ids"), list) else []
+        ct["other_ids"] = other_ids + [{"id": former["CTIS"], "source": "CTIS", "type": "CTIS_FORMER_VERSION"}]
+        # The links declared by the former version are kept, if the latest one does not declare any
+        for id_type in ["NCTId", "eudraCT"]:
+            if not is_valid_id(ct.get(id_type)) and is_valid_id(former.get(id_type)):
+                ct[id_type] = former[id_type]
+    logger.debug(f"{len(former_versions)} former versions of resubmitted CTIS trials removed")
+    return [ct for ct in cts if latest[get_ctis_base(ct["CTIS"])] is ct]
+
+
+def is_true(x):
+    # Python or numpy boolean (NaN and None are not true)
+    return pd.api.types.is_bool(x) and bool(x)
+
+
+def merge_history_entries(entries):
+    # Entries of the same millesime from several registries: union of the references, results if any registry has some
+    merged = {"references": [], "has_results": False, "has_results_or_publications": False, "results_first_submit_date": None}
+    for entry in entries:
+        for reference in entry.get("references") or []:
+            if reference not in merged["references"]:
+                merged["references"].append(reference)
+        for boolean_field in ["has_results", "has_results_or_publications"]:
+            merged[boolean_field] = merged[boolean_field] or is_true(entry.get(boolean_field))
+        dates = [d for d in [merged["results_first_submit_date"], entry.get("results_first_submit_date")] if isinstance(d, str)]
+        merged["results_first_submit_date"] = min(dates) if len(dates) > 0 else None
+    return merged
 
 
 def untransform_ct(ct):
